@@ -63,12 +63,6 @@ constexpr uint16_t SUBST_READY = 15, UPDATE_FREE = 13;
 // chain exactly like UPDATE_READY. Skipped heads still emit the credit so a
 // short sequence cannot stall the chain.
 constexpr uint16_t U_FREE = 14;
-// Trace marker gate: bisect run only, strip after locating the stall.
-#ifdef KDA_BISECT_TRACE2
-#define T2C(...) AscendC::printf(__VA_ARGS__)
-#else
-#define T2C(...)
-#endif
 // Flag ids follow the hardware's proven routing: AIV-sourced sets land
 // on ids 0-7/12/13, AIC-sourced sets on ids 8-11. SUBST and PRODUCTS
 // are single ids whose set/wait orders match on both sides (both walk
@@ -155,21 +149,13 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 if (chunk >= plan.counts[s]) continue;
                 int c = plan.bases[s] + chunk;
                 uint64_t off = uint64_t(c) * M * D;
-                T2C("C%d d%d.%d\n", GetBlockIdx(), chunk, s);
                 auto xslot = xs_all[(s * 2 + (chunk & 1)) * M * M];
                 auto nslot = ns_all[(s * 2 + (chunk & 1)) * SS];
                 // Coupling: lower-left block of the inverse from the negated
                 // strict band and the diagonal inverses (solve_l1 sequence:
                 // pass 0 forms Lneg@X11, pass 1 applies X22 to its transpose).
-#ifndef KDA_BISECT_NOSUBST
                 CrossCoreWaitFlag(SUBST_READY);
                 PipeBarrier<PIPE_ALL>();
-#endif
-#ifdef KDA_BISECT_COUPLE
-                // Bisect probe B: coupling and W/U matmuls fully disabled;
-                // only the SUBST rendezvous remains. D1/D2 consume lq for
-                // both operand halves; no L0C product is staged.
-#else
                 kda950::LoadNz<S, S>(aa, nslot);
                 kda950sf::LoadInverseSub(bb, xslot, true);
                 // printf-off
@@ -184,8 +170,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
                 Mmad(cc, aa, bb, MmadParams(S, S, S, 0, false, true));
                 SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
-#endif
-#ifndef KDA_BISECT_COUPLE
                 // Pass-2 product = X21, the lower-left block of the
                 // inverse. Fixpipe it into the free L1 gap beside prlow
                 // (clean region, verified against the CV split path).
@@ -200,7 +184,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 // product -> GM -> L1 relay (the xslot publish). The upper
                 // half of the subst frame is already [X11|0] because the
                 // AIVs zero-fill the full frame before placing blocks.
-#if !defined(KDA_BISECT_NOWU)
                 for (int k = 0; k < M / 16; ++k) {
                     for (int m = 0; m < S / 16; ++m) {
                         LoadData(aa[(k * 2 + m) * 256], xslot[k * 1024 + m * 256],
@@ -230,7 +213,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 // The previous head's U tile must be consumed from the shared
                 // work slot before this head's tile overwrites it.
                 if (s > 0) CrossCoreWaitFlag(U_FREE);
-                T2C("C%d dw%d.%d\n", GetBlockIdx(), chunk, s);
                 for (int iv = 0; iv < 2; ++iv) {
                     // DataCopyParams count 32-byte blocks: a BV bf16 column
                     // slice is BV/16 blocks with (D-BV)/16 row stride.
@@ -246,25 +228,15 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                     SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
                     kda950::L0cToUb<S, BV>(work[S * BV], cc[TILE], iv);
                 }
-#endif
-#endif
                 // D1 = W@S into the shared receive slot; D2 = qg@S is held
                 // in L0C until phase two publishes it to the update staging.
                 auto rx13 = rx13_all[s * RX_STRIDE];
                 // printf-off
-#if defined(KDA_BISECT_COUPLE) || defined(KDA_BISECT_NOWU)
-                DataCopy(lq, q[off], Nd2NzParams(1, M, D, 0, D, M, 1, 0));
-                CrossCoreWaitFlag(STATE_READY + s);
-                SetFlag<HardEvent::MTE2_MTE1>(e21); WaitFlag<HardEvent::MTE2_MTE1>(e21);
-                kda950::LoadAFromNz<M, D>(aa, lq);
-                kda950::LoadAFromNz<M, D>(aa[M * D], lq);
-#else
                 kda950::LoadAFromNz<M, D>(aa, wp);
                 DataCopy(lq, q[off], Nd2NzParams(1, M, D, 0, D, M, 1, 0));
                 CrossCoreWaitFlag(STATE_READY + s);
                 SetFlag<HardEvent::MTE2_MTE1>(e21); WaitFlag<HardEvent::MTE2_MTE1>(e21);
                 kda950::LoadAFromNz<M, D>(aa[M * D], lq);
-#endif
                 auto ls = ls_all[s * 2 * STATE];
                 for (int iv = 0; iv < 2; ++iv)
                     LoadData(bb[iv * STATE], ls[iv * STATE],
@@ -285,7 +257,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 if (chunk >= plan.counts[s]) continue;
                 int c = plan.bases[s] + chunk;
                 uint64_t off = uint64_t(c) * M * D;
-                T2C("C%d p%d.%d\n", GetBlockIdx(), chunk, s);
                 auto lv = lv_all[s * D * M];
                 auto lx = lx_all[s * D * M];
                 auto rx13 = rx13_all[s * RX_STRIDE];
@@ -313,7 +284,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                          MmadParams(M, BV, M, 0, false, true));
                 SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
                 CrossCoreWaitFlag(UPDATE_FREE);
-                T2C("C%d pw%d.%d\n", GetBlockIdx(), chunk, s);
                 for (int iv = 0; iv < 2; ++iv) {
                     kda950::L0cToUb<M, BV>(work, cc[HOLD_D2 + (s * 2 + iv) * TILE], iv);
                     kda950::L0cToUb<BV / 2, D, D>(rx4, cc[iv * BV * 16], iv);
@@ -324,7 +294,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 CrossCoreSetFlag<2, PIPE_FIX>(UPDATE_READY);
             }
             CrossCoreWaitFlag(UPDATE_FREE);
-            T2C("C%d cw%d\n", GetBlockIdx(), chunk);
         }
         PipeBarrier<PIPE_ALL>();
         return;
@@ -390,7 +359,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
         // Substitution for chunk 0 runs before the chunk loop; iterations
         // printf-off
         // substitute chunk c+1 ahead of the Cube stages for chunk c.
-#ifndef KDA_BISECT_NOSUBST
         for (int s = 0; s < plan.nh; ++s) {
             if (plan.counts[s] <= 0) continue;
             if (iv == 0) {
@@ -458,9 +426,7 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
             // printf-off
             CrossCoreSetFlag<2, PIPE_MTE3>(SUBST_READY);
         }
-#endif
         for (int chunk = 0; chunk < plan.chunks; ++chunk) {
-#ifndef KDA_BISECT_NOSUBST
             for (int s = 0; s < plan.nh; ++s) {
                 if (chunk + 1 >= plan.counts[s]) continue;
                 if (iv == 0) {
@@ -518,19 +484,16 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 }
                 CrossCoreSetFlag<2, PIPE_MTE3>(SUBST_READY);
             }
-#endif
             for (int s = 0; s < plan.nh; ++s) {
                 if (chunk >= plan.counts[s]) {
                     // Head inactive: work stays untouched, but the next
                     // active head's U overwrite still needs the credit.
-                    T2C("V%d.%d rs%d.%d\n", blk, iv, chunk, s);
-                    if (s + 1 < plan.nh && chunk < plan.counts[s + 1])
+                        if (s + 1 < plan.nh && chunk < plan.counts[s + 1])
                         CrossCoreSetFlag<2, PIPE_V>(U_FREE);
                     continue;
                 }
                 int bh = plan.heads[s], c = plan.bases[s] + chunk;
                 auto rx13 = rx13_all[s * RX_STRIDE];
-                T2C("V%d.%d r%d.%d\n", blk, iv, chunk, s);
                 LocalTensor<bfloat16_t> resid_a(TPosition::A1, LV + (s * D * M + iv * BV * FR) * 2, BV * M);
                 LocalTensor<bfloat16_t> resid_b(TPosition::B1, LX + (s * D * M + iv * BV * M) * 2, BV * M);
                 // printf-off
@@ -557,7 +520,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 // work no longer holds this head's U tile: release the slot
                 // for the next head's overwrite once the Cast read drains.
                 PipeBarrier<PIPE_V>();
-                T2C("V%d.%d rc%d.%d\n", blk, iv, chunk, s);
                 if (s + 1 < plan.nh && chunk < plan.counts[s + 1])
                     CrossCoreSetFlag<2, PIPE_V>(U_FREE);
                 SetFlag<HardEvent::V_MTE3>(ev3); WaitFlag<HardEvent::V_MTE3>(ev3);
@@ -579,7 +541,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 DataCopy(dec, decay[uint64_t(c) * D], D);
                 // printf-off
                 CrossCoreWaitFlag(UPDATE_READY);
-                T2C("V%d.%d u%d.%d\n", blk, iv, chunk, s);
                 SetFlag<HardEvent::MTE2_V>(e2v); WaitFlag<HardEvent::MTE2_V>(e2v);
                 Muls(work, work, scale, TILE);
                 Add(rx13, rx13, work, TILE);
@@ -606,7 +567,6 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 }
                 PipeBarrier<PIPE_ALL>();
                 CrossCoreSetFlag<2, PIPE_V>(UPDATE_FREE);
-                T2C("V%d.%d uf%d.%d\n", blk, iv, chunk, s);
                 SetFlag<HardEvent::MTE3_V>(e3v); WaitFlag<HardEvent::MTE3_V>(e3v);
                 if (chunk + 1 < plan.counts[s]) {
                     auto packed = rx13.ReinterpretCast<bfloat16_t>();
