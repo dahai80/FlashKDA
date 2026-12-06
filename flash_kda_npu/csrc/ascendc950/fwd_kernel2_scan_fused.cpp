@@ -33,7 +33,13 @@ static_assert(M == 64, "fused scan requires M64");
 static_assert(MAXH <= 4, "head map and UB budget require MAXH <= 4");
 constexpr int D13 = 128 * 1024, WORK = 192 * 1024, TX = 208 * 1024;
 constexpr int D4 = 224 * 1024, OUT = TX;
+// Dedicated upper-half receive window for the state update: the phase-2
+// fixpipe used to alias it into rx13_all[(s+1)%4], a cross-head overlap
+// that left no protocol hole but is the only UB window written by one
+// head's phase-2 fixpipe and read under another head's UPDATE_READY.
+constexpr int RX4U = 228 * 1024;
 constexpr int EYE = 240 * 1024, ND = EYE + SS * 4, LNX = ND + M * M * 2;
+static_assert(RX4U + 2 * RX_STRIDE <= EYE, "rx4 upper window budget");
 // Decay rides in the LNX slot: the negated strict band is dead once its
 // UbToL1Nz completes, well before the update stage loads decay.
 constexpr int DEC = LNX;
@@ -314,7 +320,7 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 auto lv = lv_all[s * D * M];
                 auto lx = lx_all[s * D * M];
                 auto rx13 = rx13_all[s * RX_STRIDE];
-                auto rx4_upper = rx13_all[((s + 1) % 4) * RX_STRIDE];
+                auto rx4_upper = LocalTensor<float>(TPosition::VECCALC, RX4U, RX_STRIDE);
 #ifndef KDA_SKIP_UPD
                 PipeBarrier<PIPE_ALL>();
                 if constexpr (M == FR) DataCopy(la, aq[uint64_t(c) * M * M], M * M);
@@ -605,7 +611,7 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 int bh = plan.heads[s], c = plan.bases[s] + chunk;
                 auto state = states[s * STATE];
                 auto rx13 = rx13_all[s * RX_STRIDE];
-                auto rx4_upper = rx13_all[((s + 1) % 4) * RX_STRIDE];
+                auto rx4_upper = LocalTensor<float>(TPosition::VECCALC, RX4U, RX_STRIDE);
                 SetFlag<HardEvent::V_MTE2>(evm2); WaitFlag<HardEvent::V_MTE2>(evm2);
                 DataCopy(dec, decay[uint64_t(c) * D], D);
                 // printf-off
