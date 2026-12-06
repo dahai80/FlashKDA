@@ -46,6 +46,9 @@ PRE_CV_950 = os.environ.get("KDA_950_PRE_CV", "0") == "1"
 # Skip the in-kernel q/k l2norm pass; callers must pass pre-normalized bf16 q/k
 # (the serving wire and the comparison harness already do).
 QK_PRENORM = os.environ.get("KDA_QK_PRENORM", "0") == "1"
+# Fold the two-level solve into the persistent scan: one MIX launch replaces
+# solve+cube+k2 and removes the W/U/A16 GM round trips (950, M64 only).
+FUSE_SCAN = os.environ.get("KDA_FUSE_SCAN", "0") == "1"
 # Cap resident heads so FP32 states and aliased staging fit in the 192 KiB UB.
 # Keep the cap consistent with the compiled kernel to prevent buffer overruns.
 PERSIST_MAXH = max(1, min(4 if CHUNK <= 64 else 2,
@@ -468,12 +471,15 @@ def _launch_solve_two_level(c_solve, c, nch, asm_nchunk, wu_nchunk, overlap, L, 
 
 def _defines() -> str:
     """Override kernel defaults so RTC geometry matches host buffer layouts."""
-    return ("#define KDA_CHUNK %d\n#define KDA_SOLVE_WIDE_NCHUNK %d\n"
+    prefix = ("#define KDA_CHUNK %d\n#define KDA_SOLVE_WIDE_NCHUNK %d\n"
             "#define KDA_SOLVE_WIDE_SUBB %d\n#define KDA_ASM_NCHUNK %d\n"
             "#define KDA_WU_NCHUNK %d\n#define KDA_MAXH %d\n"
             % (CHUNK, SOLVE_WIDE_NCHUNK, SOLVE_WIDE_SUBB, ASM_NCHUNK,
                _wu_nchunk(), PERSIST_MAXH))
-
+    for k in sorted(os.environ):
+        if k.startswith("KDA_BISECT_") and os.environ[k] == "1":
+            prefix += "#define %s 1" % k + chr(10)
+    return prefix
 
 def compile_config() -> dict[str, int]:
     """Report effective compile geometry and solve defaults alongside timings."""
@@ -496,6 +502,7 @@ def compile_config() -> dict[str, int]:
         "KDA_950_SOLVE_OFFSETS": int(SOLVE_OFFSETS_950 and _use_solve_l1()),
         "KDA_950_PRE_CV": int(is_950 and PRE_CV_950),
         "KDA_QK_PRENORM": int(QK_PRENORM),
+        "KDA_FUSE_SCAN": int(FUSE_SCAN),
         "KDA_SOLVE_FUSE": int(SOLVE_FUSE),
         "nv": NV,
     }
@@ -520,6 +527,12 @@ def _rtc_source(rel: str, name: str) -> str:
             if STATE_PACK_VF_950:
                 prefix += "#define KDA_950_STATE_PACK_VF 1\n"
             rel = "flash_kda_npu/csrc/ascendc950/fwd_kernel2_cv.cpp"
+        if name == "kda_k2_scan_fused":
+            # The fused scan consumes the solve helpers (SolveRowVF needs the
+            # wide-solve gate) and the L0C->L1 Fixpipe (solve-L1 gate).
+            prefix += ("#define KDA_950_DIRECT_CV 1\n#define KDA_950_WIDE_SOLVE 1\n"
+                       "#define KDA_950_SOLVE_L1 1\n")
+            rel = "flash_kda_npu/csrc/ascendc950/fwd_kernel2_scan_fused.cpp"
         if SOLVE_VF_950:
             prefix += "#define KDA_950_SOLVE_VF 1\n"
             if name == "kda_solve_wu_wide":
@@ -534,6 +547,8 @@ def _rtc_source(rel: str, name: str) -> str:
         for header in ("common.h", "pre_gram.h", "solve.h"):
             prefix += (PACKAGE_ROOT / "csrc/ascendc950" / header).read_text(encoding="utf-8-sig") + "\n"
         if DIRECT_CV_950 and name == "kda_k2_persistent_loop":
+            prefix += (PACKAGE_ROOT / "csrc/ascendc950/state.h").read_text(encoding="utf-8-sig") + "\n"
+        if name == "kda_k2_scan_fused":
             prefix += (PACKAGE_ROOT / "csrc/ascendc950/state.h").read_text(encoding="utf-8-sig") + "\n"
     if is_950 and _use_solve_l1() and name == "kda_solve_fused":
         source = (PACKAGE_ROOT / "csrc/ascendc950/fwd_kernel1_solve_l1.cpp").read_text(encoding="utf-8-sig")
@@ -565,6 +580,8 @@ if SOLVE_FUSE:
         "kda_solve_assemble", "kda_solve_wu_cube_kernel")]
     _SOURCES.append(("flash_kda_npu/csrc/ascendc/fwd_kernel1_solve_fused.cpp",
                      "kda_solve_fused", [8] * 6 + [4]))
+_SOURCES.append(("flash_kda_npu/csrc/ascendc950/fwd_kernel2_scan_fused.cpp",
+                 "kda_k2_scan_fused", [8] * 12 + [4] * 8))
 
 
 def _compile_all() -> None:
@@ -840,29 +857,36 @@ def kda_fwd_ascendc(
             pre_args, stream)
     finish("pre_gram_ms", "pre_gram_start")
 
-    a16 = torch.empty((solve_chunk_heads, CHUNK, CHUNK), dtype=torch.bfloat16, device=q.device)
-    W = torch.empty((solve_chunk_heads, CHUNK, D), dtype=torch.bfloat16, device=q.device)
-    # U is consumed by vector subtraction, so retain its FP32 Cube sum.
-    U = torch.empty(W.shape, dtype=torch.float32, device=q.device)
-    mark("solve_start")
-    if SOLVE_WIDE_SUBB > 1:
-        sub = CHUNK // SOLVE_WIDE_SUBB
-        bf16 = torch.bfloat16
-        lneg = torch.empty((solve_chunk_heads, sub * sub), dtype=bf16, device=q.device)
-        _launch_solve_two_level(
-            solve_chunk_heads, chunk_heads, SOLVE_WIDE_NCH, ASM_NCHUNK, _wu_nchunk(),
-            SOLVE_OVERLAP, L, _tri_eye(q.device, CHUNK // SOLVE_WIDE_SUBB),
-            a16, lneg, rk, rv, W, U, stream)
+    fused_scan = (current_caps().is_950 and DIRECT_CV_950 and CHUNK == 64 and FUSE_SCAN)
+    if fused_scan:
+        # The scan kernel solves and assembles A_inv itself; no solve stage,
+        # no W/U/A16 buffers, no lneg. L stays fp32 from pre_gram.
+        mark("solve_start")
+        finish("solve_ms", "solve_start")
     else:
-        # Retain the unused coupling argument so single-level builds share the same ABI.
-        solve_args = _pack_ptrs([L, _tri_eye(q.device), a16, None])
-        solve_args += [_pack_int32(chunk_heads)]
-        _launch("kda_solve_wu_wide", solve_chunk_heads // SOLVE_WIDE_NCHUNK, solve_args, stream)
-        # The Cube needs the bf16 A_inv the substitution just wrote, so the two
-        # launches stay ordered on the stream.
-        _launch("kda_solve_wu_cube_kernel", (chunk_heads + _wu_nchunk() - 1) // _wu_nchunk(),
-                _pack_ptrs([a16, rk, rv, W, U]) + [_pack_int32(chunk_heads)], stream)
-    finish("solve_ms", "solve_start")
+        a16 = torch.empty((solve_chunk_heads, CHUNK, CHUNK), dtype=torch.bfloat16, device=q.device)
+        W = torch.empty((solve_chunk_heads, CHUNK, D), dtype=torch.bfloat16, device=q.device)
+        # U is consumed by vector subtraction, so retain its FP32 Cube sum.
+        U = torch.empty(W.shape, dtype=torch.float32, device=q.device)
+        mark("solve_start")
+        if SOLVE_WIDE_SUBB > 1:
+            sub = CHUNK // SOLVE_WIDE_SUBB
+            bf16 = torch.bfloat16
+            lneg = torch.empty((solve_chunk_heads, sub * sub), dtype=bf16, device=q.device)
+            _launch_solve_two_level(
+                solve_chunk_heads, chunk_heads, SOLVE_WIDE_NCH, ASM_NCHUNK, _wu_nchunk(),
+                SOLVE_OVERLAP, L, _tri_eye(q.device, CHUNK // SOLVE_WIDE_SUBB),
+                a16, lneg, rk, rv, W, U, stream)
+        else:
+            # Retain the unused coupling argument so single-level builds share the same ABI.
+            solve_args = _pack_ptrs([L, _tri_eye(q.device), a16, None])
+            solve_args += [_pack_int32(chunk_heads)]
+            _launch("kda_solve_wu_wide", solve_chunk_heads // SOLVE_WIDE_NCHUNK, solve_args, stream)
+            # The Cube needs the bf16 A_inv the substitution just wrote, so the two
+            # launches stay ordered on the stream.
+            _launch("kda_solve_wu_cube_kernel", (chunk_heads + _wu_nchunk() - 1) // _wu_nchunk(),
+                    _pack_ptrs([a16, rk, rv, W, U]) + [_pack_int32(chunk_heads)], stream)
+        finish("solve_ms", "solve_start")
 
     # Keep FP32 state resident to avoid per-chunk state transfers and rounding.
     state_output = None
@@ -889,13 +913,26 @@ def kda_fwd_ascendc(
     h0 = None if initial_state is None else initial_state.view(sequence_heads, D, D)
     # Transpose kg fractals during L0B loading to avoid a separate layout copy.
     mark("k2_start")
-    _launch("kda_k2_persistent_loop", persistent_blocks,
-            _pack_ptrs([U, W, qg, aqk16, kg, decay, d1, d2, d3, d4f,
-                        out_public, vnew_t, h0, state_output, s16, sequence_meta, head_map]) +
-            [_pack_int32(sequence_heads), _pack_int32(max_chunks), _pack_int32(NV),
-             _pack_int32(persistent_blocks), _pack_float32(scale), _pack_int32(heads),
-             _pack_int32(state_output is not None and state_output.dtype == torch.bfloat16),
-             _pack_int32(steps)], stream)
+    if fused_scan:
+        # Cube product relay scratch (L0C->GM->L1): 32 KB covers the
+        # coupling pass tile, the coupling result tile and the W product.
+        fused_scratch = torch.empty(8192, dtype=torch.float32, device=q.device)
+        # One MIX launch: solve, assembly, W/U and the recurrence scan.
+        _launch("kda_k2_scan_fused", persistent_blocks,
+                _pack_ptrs([L, rk, rv, qg, aqk16, kg, decay, out_public, h0,
+                            state_output, sequence_meta, head_map, fused_scratch]) +
+                [_pack_int32(sequence_heads), _pack_int32(max_chunks), _pack_int32(NV),
+                 _pack_int32(persistent_blocks), _pack_float32(scale), _pack_int32(heads),
+                 _pack_int32(state_output is not None and state_output.dtype == torch.bfloat16),
+                 _pack_int32(steps)], stream)
+    else:
+        _launch("kda_k2_persistent_loop", persistent_blocks,
+                _pack_ptrs([U, W, qg, aqk16, kg, decay, d1, d2, d3, d4f,
+                            out_public, vnew_t, h0, state_output, s16, sequence_meta, head_map]) +
+                [_pack_int32(sequence_heads), _pack_int32(max_chunks), _pack_int32(NV),
+                 _pack_int32(persistent_blocks), _pack_float32(scale), _pack_int32(heads),
+                 _pack_int32(state_output is not None and state_output.dtype == torch.bfloat16),
+                 _pack_int32(steps)], stream)
     finish("k2_ms", "k2_start")
     final_state = None if not output_final_state else (
         final_state if final_state is not None else

@@ -253,6 +253,19 @@ extern "C" __global__ __aicore__ void kda_k2_persistent_loop(
                 DataCopy(dec, decay[uint64_t(c) * D], D);
                 CrossCoreWaitFlag(UPDATE_READY);
                 SetFlag<HardEvent::MTE2_V>(e2v); WaitFlag<HardEvent::MTE2_V>(e2v);
+#ifdef KDA_BISECT_RX4DUMP
+                // Bisect probe: publish the rx4/rx4_upper tiles as seen by
+                // this subblock right before consumption. Sink is the
+                // initial-state GM buffer (same layout as final32, only
+                // read during phase 0), so the later state export in
+                // final32 cannot overwrite the dump.
+                SetFlag<HardEvent::V_MTE3>(ev3); WaitFlag<HardEvent::V_MTE3>(ev3);
+                uint64_t dmp = (uint64_t(bh) * 2 + iv) * STATE;
+                DataCopy(initial[dmp], rx4, STATE / 2);
+                DataCopy(initial[dmp + STATE / 2], rx4_upper, STATE / 2);
+                SetFlag<HardEvent::MTE3_V>(e3v); WaitFlag<HardEvent::MTE3_V>(e3v);
+                SetFlag<HardEvent::V_MTE2>(evm2); WaitFlag<HardEvent::V_MTE2>(evm2);
+#endif
                 Muls(work, work, scale, TILE);
                 Add(rx13, rx13, work, TILE);
                 Cast(ob, rx13, RoundMode::CAST_RINT, TILE);

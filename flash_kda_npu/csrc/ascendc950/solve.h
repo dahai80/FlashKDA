@@ -81,11 +81,11 @@ __simd_vf__ inline void SolveRowVF(__ubuf__ float* af, __ubuf__ float* lraw,
 #if defined(KDA_950_SOLVE_L1)
 // dav-3510 L0C->L1 NZ dstStride is the column-block pitch in elements.
 // DestRows can exceed Rows when replacing a block of a larger inverse tile.
-template<int Rows, int Cols, int DestRows=Rows>
+template<int Rows, int Cols, int DestRows=Rows, int SrcRows=Rows>
 __aicore__ inline void L0cToL1Nz(AscendC::LocalTensor<bfloat16_t> dst,
                                 AscendC::LocalTensor<float> src) {
     AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> p;
-    p.mSize=Rows; p.nSize=Cols; p.srcStride=Rows; p.dstStride=DestRows*16;
+    p.mSize=Rows; p.nSize=Cols; p.srcStride=SrcRows; p.dstStride=DestRows*16;
     p.quantPre=QuantMode_t::F322BF16;
     AscendC::Fixpipe<bfloat16_t,float,AscendC::CFG_NZ>(dst,src,p);
 }
