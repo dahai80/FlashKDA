@@ -126,8 +126,12 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
         // bit-exact against the CV split path over repeated launch sweeps.
         // The block-split W/U below consumes X21 directly from x21low, so
         // no cube product needs to reach the AIV-co-written xslot frame.
-        LocalTensor<bfloat16_t> prlow(TPosition::B1, 256 * 1024, SS);
-        LocalTensor<bfloat16_t> x21low(TPosition::A1, 256 * 1024 + SS * 2, SS);
+        // Coupling products are double-buffered by chunk parity: coupling
+        // for chunk c+1 runs during iteration c, off the critical path of
+        // the assembly -> W -> U chain that consumes it.
+        static_assert(256 * 1024 + 4 * SS * 2 <= 272 * 1024, "coupling parity gap");
+        LocalTensor<bfloat16_t> prlow(TPosition::B1, 256 * 1024, 2 * SS);
+        LocalTensor<bfloat16_t> x21low(TPosition::A1, 256 * 1024 + 2 * SS * 2, 2 * SS);
         LocalTensor<bfloat16_t> lv_all(TPosition::A1, LV, MAXH * D * M);
         LocalTensor<bfloat16_t> lx_all(TPosition::B1, LX, MAXH * D * M);
         LocalTensor<bfloat16_t> lq(TPosition::A1, LQ, M * D);
@@ -139,43 +143,52 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
         LocalTensor<bfloat16_t> rb(TPosition::B1, RB, M * D);
         LocalTensor<bfloat16_t> ls_all(TPosition::B1, LS, MAXH * 2 * STATE);
         LocalTensor<bfloat16_t> aa(TPosition::A2, 0, A_ELEMS);
+        // Private A2 operand for the pipelined coupling passes; sits in the
+        // unused upper half of the 64KB A2 window beside the W/U blocks.
+        LocalTensor<bfloat16_t> ac(TPosition::A2, A_ELEMS * 2, SS);
         LocalTensor<bfloat16_t> bb(TPosition::B2, 0, 2 * STATE);
         LocalTensor<float> cc(TPosition::CO1, 0, HOLD_D2 + MAXH * 2 * TILE);
         LocalTensor<float> rx13_all(TPosition::VECCALC, D13, 4 * RX_STRIDE);
         LocalTensor<float> work(TPosition::VECCALC, WORK, TILE);
         LocalTensor<float> rx4(TPosition::VECCALC, D4, STATE / 2);
+        // Prologue: couple chunk 0 for every head so the main loop can run
+        // coupling one chunk ahead of its consumers. Coupling forms the
+        // lower-left block of the inverse from the negated strict band and
+        // the diagonal inverses (solve_l1 sequence: pass 0 forms Lneg@X11,
+        // pass 1 applies X22 to its transpose); products land in the
+        // chunk-parity slot of the L1 gap.
+        for (int s = 0; s < plan.nh; ++s) {
+            if (plan.counts[s] <= 0) continue;
+            auto xslot = xs_all[s * 2 * M * M];
+            CrossCoreWaitFlag(SUBST_READY);
+            PipeBarrier<PIPE_ALL>();
+            kda950::LoadNz<S, S>(ac, ns_all[s * 2 * SS]);
+            kda950sf::LoadInverseSub(bb, xslot, true);
+            SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
+            Mmad(cc, ac, bb, MmadParams(S, S, S, 0, false, true));
+            SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
+            kda950::L0cToL1Nz<S, S>(prlow, cc);
+            PipeBarrier<PIPE_ALL>();
+            SetFlag<HardEvent::FIX_MTE1>(efm); WaitFlag<HardEvent::FIX_MTE1>(efm);
+            kda950sf::LoadInverseSub(ac, xslot[2 * M * 16 + S * 16], false);
+            kda950::LoadTransposeNz<S, S>(bb, prlow);
+            SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
+            Mmad(cc, ac, bb, MmadParams(S, S, S, 0, false, true));
+            SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
+            kda950::L0cToL1Nz<S, S>(x21low, cc);
+            PipeBarrier<PIPE_ALL>();
+            SetFlag<HardEvent::FIX_MTE1>(efm); WaitFlag<HardEvent::FIX_MTE1>(efm);
+        }
         for (int chunk = 0; chunk < plan.chunks; ++chunk) {
             for (int s = 0; s < plan.nh; ++s) {
                 if (chunk >= plan.counts[s]) continue;
                 int c = plan.bases[s] + chunk;
                 uint64_t off = uint64_t(c) * M * D;
                 auto xslot = xs_all[(s * 2 + (chunk & 1)) * M * M];
-                auto nslot = ns_all[(s * 2 + (chunk & 1)) * SS];
-                // Coupling: lower-left block of the inverse from the negated
-                // strict band and the diagonal inverses (solve_l1 sequence:
-                // pass 0 forms Lneg@X11, pass 1 applies X22 to its transpose).
-                CrossCoreWaitFlag(SUBST_READY);
-                PipeBarrier<PIPE_ALL>();
-                kda950::LoadNz<S, S>(aa, nslot);
-                kda950sf::LoadInverseSub(bb, xslot, true);
-                // printf-off
-                SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
-                Mmad(cc, aa, bb, MmadParams(S, S, S, 0, false, true));
-                SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
-                kda950::L0cToL1Nz<S, S>(prlow, cc);
-                PipeBarrier<PIPE_ALL>();
-                SetFlag<HardEvent::FIX_MTE1>(efm); WaitFlag<HardEvent::FIX_MTE1>(efm);
-                kda950sf::LoadInverseSub(aa, xslot[2 * M * 16 + S * 16], false);
-                kda950::LoadTransposeNz<S, S>(bb, prlow);
-                SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
-                Mmad(cc, aa, bb, MmadParams(S, S, S, 0, false, true));
-                SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
-                // Pass-2 product = X21, the lower-left block of the
-                // inverse. Fixpipe it into the free L1 gap beside prlow
-                // (clean region, verified against the CV split path).
-                kda950::L0cToL1Nz<S, S>(x21low, cc);
-                PipeBarrier<PIPE_ALL>();
-                SetFlag<HardEvent::FIX_MTE1>(efm); WaitFlag<HardEvent::FIX_MTE1>(efm);
+                // Coupling for this chunk finished during the previous
+                // iteration (or the prologue); the parity slot holds its
+                // pass-2 product (X21).
+                auto x21s = x21low[(chunk & 1) * SS];
                 // Block-split W/U: Xinv is lower block triangular
                 // ([X11,0],[X21,X22]), so W = Xinv@Rk and U = Xinv@Rv split
                 // into top = [X11|0]@R and bot = [X21|X22]@R. Two S-row
@@ -190,7 +203,7 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                                  LoadData2dParams(0, 1, 1, 0, 0, false, 0));
                         auto abot = aa[2048 + (k * 2 + m) * 256];
                         if (k < 2)
-                            LoadData(abot, x21low[k * 512 + m * 256],
+                            LoadData(abot, x21s[k * 512 + m * 256],
                                      LoadData2dParams(0, 1, 1, 0, 0, false, 0));
                         else
                             LoadData(abot, xslot[2560 + (k - 2) * 1024 + m * 256],
@@ -227,6 +240,35 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                     Mmad(cc[TILE], aa[2048], bb, MmadParams(S, BV, M, 0, false, true));
                     SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
                     kda950::L0cToUb<S, BV>(work[S * BV], cc[TILE], iv);
+                }
+                // Software pipeline: couple chunk c+1 into the opposite
+                // parity slot here, where the cube would otherwise idle on
+                // the AIV state publish below. Coupling is state-independent
+                // (reads only the substitution frame of chunk c+1), so its
+                // two Mmad+fixpipe passes drop off the assembly -> W -> U
+                // critical path of the next iteration.
+                if (chunk + 1 < plan.counts[s]) {
+                    auto xslot1 = xs_all[(s * 2 + ((chunk + 1) & 1)) * M * M];
+                    auto prs1 = prlow[((chunk + 1) & 1) * SS];
+                    auto x21s1 = x21low[((chunk + 1) & 1) * SS];
+                    CrossCoreWaitFlag(SUBST_READY);
+                    PipeBarrier<PIPE_ALL>();
+                    kda950::LoadNz<S, S>(ac, ns_all[(s * 2 + ((chunk + 1) & 1)) * SS]);
+                    kda950sf::LoadInverseSub(bb, xslot1, true);
+                    SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
+                    Mmad(cc, ac, bb, MmadParams(S, S, S, 0, false, true));
+                    SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
+                    kda950::L0cToL1Nz<S, S>(prs1, cc);
+                    PipeBarrier<PIPE_ALL>();
+                    SetFlag<HardEvent::FIX_MTE1>(efm); WaitFlag<HardEvent::FIX_MTE1>(efm);
+                    kda950sf::LoadInverseSub(ac, xslot1[2 * M * 16 + S * 16], false);
+                    kda950::LoadTransposeNz<S, S>(bb, prs1);
+                    SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
+                    Mmad(cc, ac, bb, MmadParams(S, S, S, 0, false, true));
+                    SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
+                    kda950::L0cToL1Nz<S, S>(x21s1, cc);
+                    PipeBarrier<PIPE_ALL>();
+                    SetFlag<HardEvent::FIX_MTE1>(efm); WaitFlag<HardEvent::FIX_MTE1>(efm);
                 }
                 // D1 = W@S into the shared receive slot; D2 = qg@S is held
                 // in L0C until phase two publishes it to the update staging.
