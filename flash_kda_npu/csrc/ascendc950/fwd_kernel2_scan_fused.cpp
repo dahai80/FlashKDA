@@ -115,9 +115,7 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
         auto e21 = pipe.AllocEventID<HardEvent::MTE2_MTE1>();
         auto e1m = pipe.AllocEventID<HardEvent::MTE1_M>();
         auto emf = pipe.AllocEventID<HardEvent::M_FIX>();
-#ifdef KDA_BISECT_COUPLERD
         auto efm = pipe.AllocEventID<HardEvent::FIX_MTE1>();
-#endif
         auto egm = pipe.AllocEventID<HardEvent::FIX_MTE2>();
         Schedule plan(GetBlockIdx(), NBLK, BH, NT, NH, T, pSequences, pHeadMap);
         if (!plan.nh) return;
@@ -127,13 +125,18 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
         kg.SetGlobalBuffer((__gm__ bfloat16_t*)pKgT);
         rk.SetGlobalBuffer((__gm__ bfloat16_t*)pRk);
         rv.SetGlobalBuffer((__gm__ bfloat16_t*)pRv);
-        // Scratch GM relay for cube products: the L0C->L1 fixpipe corrupts
-        // L1/L0A ECC under concurrent AIV MTE3->L1 traffic, so every cube
-        // product now routes L0C->GM (fixpipe) ->L1 (MTE2 Nd2Nz).
+        // Cube-private products (coupling pass tile, W) fixpipe straight
+        // into L1 at addresses outside the corrupt region: fixpipe targets
+        // inside 312-426K collide with concurrent AIV MTE3->L1 traffic
+        // (subst writes XS/NS) and corrupt L1/L0A ECC. pr lands in the free
+        // gap at 256-272K, wp at 448K above every AIV region. Both verified
+        // bit-exact against the CV split path over repeated launch sweeps.
+        // The coupling result tile still routes L0C->GM->L1: its target
+        // xslot is co-written by AIV subst, so it cannot move out of the
+        // AIV region.
         gs.SetGlobalBuffer((__gm__ bfloat16_t*)pScratch);
-        auto gpr = gs;
         auto gxs = gs[SS];
-        auto gwp = gs[2 * SS];
+        LocalTensor<bfloat16_t> prlow(TPosition::B1, 256 * 1024, SS);
         LocalTensor<bfloat16_t> lv_all(TPosition::A1, LV, MAXH * D * M);
         LocalTensor<bfloat16_t> lx_all(TPosition::B1, LX, MAXH * D * M);
         LocalTensor<bfloat16_t> lq(TPosition::A1, LQ, M * D);
@@ -141,7 +144,7 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
         LocalTensor<bfloat16_t> lk(TPosition::B1, LK, M * D);
         LocalTensor<bfloat16_t> xs_all(TPosition::A1, XS, MAXH * 2 * M * M);
         LocalTensor<bfloat16_t> ns_all(TPosition::B1, NS, MAXH * 2 * SS);
-        LocalTensor<bfloat16_t> wp(TPosition::A1, WP, M * D);
+        LocalTensor<bfloat16_t> wp(TPosition::A1, 448 * 1024, M * D);
         LocalTensor<bfloat16_t> pr(TPosition::B1, PR, SS);
         LocalTensor<bfloat16_t> rb(TPosition::B1, RB, M * D);
         LocalTensor<bfloat16_t> ls_all(TPosition::B1, LS, MAXH * 2 * STATE);
@@ -199,12 +202,11 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
                 Mmad(cc, aa, bb, MmadParams(S, S, S, 0, false, true));
                 SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
-                kda950::StoreNd<S, S>(gpr, cc, S);
-                SetFlag<HardEvent::FIX_MTE2>(egm); WaitFlag<HardEvent::FIX_MTE2>(egm);
-                DataCopy(pr, gpr, Nd2NzParams(1, S, S, 0, S, S, 1, 0));
-                SetFlag<HardEvent::MTE2_MTE1>(e21); WaitFlag<HardEvent::MTE2_MTE1>(e21);
+                kda950::L0cToL1Nz<S, S>(prlow, cc);
+                PipeBarrier<PIPE_ALL>();
+                SetFlag<HardEvent::FIX_MTE1>(efm); WaitFlag<HardEvent::FIX_MTE1>(efm);
                 kda950sf::LoadInverseSub(aa, xslot[2 * M * 16 + S * 16], false);
-                kda950::LoadTransposeNz<S, S>(bb, pr);
+                kda950::LoadTransposeNz<S, S>(bb, prlow);
                 SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
                 Mmad(cc, aa, bb, MmadParams(S, S, S, 0, false, true));
                 SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
@@ -233,10 +235,9 @@ extern "C" __global__ __aicore__ void kda_k2_scan_fused(
                 SetFlag<HardEvent::MTE1_M>(e1m); WaitFlag<HardEvent::MTE1_M>(e1m);
                 Mmad(cc, aa, bb, MmadParams(M, D, M, 0, false, true));
                 SetFlag<HardEvent::M_FIX>(emf); WaitFlag<HardEvent::M_FIX>(emf);
-                kda950::StoreNd<M, D>(gwp, cc, D);
-                SetFlag<HardEvent::FIX_MTE2>(egm); WaitFlag<HardEvent::FIX_MTE2>(egm);
-                DataCopy(wp, gwp, Nd2NzParams(1, M, D, 0, D, M, 1, 0));
-                SetFlag<HardEvent::MTE2_MTE1>(e21); WaitFlag<HardEvent::MTE2_MTE1>(e21);
+                kda950::L0cToL1Nz<M, D>(wp, cc);
+                PipeBarrier<PIPE_ALL>();
+                SetFlag<HardEvent::FIX_MTE1>(efm); WaitFlag<HardEvent::FIX_MTE1>(efm);
                 // The previous head's U tile must be consumed from the shared
                 // work slot before this head's tile overwrites it.
                 if (s > 0) CrossCoreWaitFlag(U_FREE);
