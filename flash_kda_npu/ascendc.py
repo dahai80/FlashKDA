@@ -477,7 +477,8 @@ def _defines() -> str:
             % (CHUNK, SOLVE_WIDE_NCHUNK, SOLVE_WIDE_SUBB, ASM_NCHUNK,
                _wu_nchunk(), PERSIST_MAXH))
     for k in sorted(os.environ):
-        if k.startswith("KDA_BISECT_") and os.environ[k] == "1":
+        if (k.startswith("KDA_BISECT_") or k.startswith("KDA_SKIP_")) \
+                and os.environ[k] == "1":
             prefix += "#define %s 1" % k + chr(10)
     return prefix
 
@@ -581,7 +582,7 @@ if SOLVE_FUSE:
     _SOURCES.append(("flash_kda_npu/csrc/ascendc/fwd_kernel1_solve_fused.cpp",
                      "kda_solve_fused", [8] * 6 + [4]))
 _SOURCES.append(("flash_kda_npu/csrc/ascendc950/fwd_kernel2_scan_fused.cpp",
-                 "kda_k2_scan_fused", [8] * 12 + [4] * 8))
+                 "kda_k2_scan_fused", [8] * 13 + [4] * 8))
 
 
 def _compile_all() -> None:
