@@ -583,6 +583,8 @@ if SOLVE_FUSE:
                      "kda_solve_fused", [8] * 6 + [4]))
 _SOURCES.append(("flash_kda_npu/csrc/ascendc950/fwd_kernel2_scan_fused.cpp",
                  "kda_k2_scan_fused", [8] * 14 + [4] * 8))
+_SOURCES.append(("flash_kda_npu/csrc/ascendc/fwd_decode1.cpp",
+                 "kda_decode1", [8] * 9 + [4] * 5))
 
 
 def _compile_all() -> None:
@@ -983,3 +985,48 @@ def kda_fwd_ascendc(
 
 # Preserve the original entry point so existing callers continue to work.
 kda_bt16_fwd_ascendc = kda_fwd_ascendc
+
+
+def kda_decode1(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    scale: float | None = None,
+    gate_mode: int = 1,
+    lower_bound: float = -5.0,
+) -> None:
+    """Single-token recurrent decode: in-place state update.
+
+    q/k/v/g: BF16 [n, H, 128] rows of the current token. beta: FP32 [n, H]
+    logits (sigmoid happens in-kernel). A_log: FP32 [H]; dt_bias: FP32
+    [H, 128]. state: FP32 [n, H, 128, 128] V-first storage, updated in
+    place. out: BF16 [n, H, 128]. Gate semantics mirror the torch decode
+    reference: softplus mode (gate_mode != 0) g = -exp(A_log) *
+    softplus(x + dt_bias); lower-bound mode g = lower_bound * sigmoid(
+    exp(A_log) * (x + dt_bias)).
+    """
+    if q.dim() != 3 or q.shape[-1] != D:
+        raise ValueError("decode expects q [n, H, 128]")
+    n, h = q.shape[0], q.shape[1]
+    for name, t, shape in (("k", k, q.shape), ("v", v, q.shape), ("g", g, q.shape),
+                           ("out", out, q.shape), ("beta", beta, (n, h)),
+                           ("A_log", A_log, (h,)), ("dt_bias", dt_bias, (h, D)),
+                           ("state", state, (n, h, D, D))):
+        if tuple(t.shape) != tuple(shape):
+            raise ValueError(f"decode {name} shape {tuple(t.shape)} != {shape}")
+    if q.device.type != "npu":
+        raise ValueError("decode requires NPU tensors")
+    _compile_all()
+    args = (_pack_ptrs([q, k, v, g, beta, A_log, dt_bias, state, out])
+            + [_pack_int32(n), _pack_int32(h),
+               _pack_float32(D ** -0.5 if scale is None else scale),
+               _pack_int32(gate_mode), _pack_float32(lower_bound)])
+    stream = torch_npu.npu.current_stream().npu_stream
+    _launch("kda_decode1", n * h, list(args), stream)
