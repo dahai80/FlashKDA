@@ -55,8 +55,9 @@ def decode_ref(q, k, v, g_raw, beta_sig, state, a_log, dt_bias):
     # transpose of [V, K]. Mirror that: state_v -> [V,K] -> transpose -> [K,V]
     s = state.float().clone()
     s_kfirst = s.transpose(-1, -2)
-    vi = beta.unsqueeze(-1) * (v.float() - (kn.unsqueeze(-2) @ s_kfirst).squeeze(-2))
-    s_new = s_kfirst * g.exp().unsqueeze(-2) + kn.unsqueeze(-1) * vi.unsqueeze(-2)
+    s_dec = s_kfirst * g.exp().unsqueeze(-1)
+    vi = beta.unsqueeze(-1) * (v.float() - (kn.unsqueeze(-2) @ s_dec).squeeze(-2))
+    s_new = s_dec + kn.unsqueeze(-1) * vi.unsqueeze(-2)
     o = (qn.unsqueeze(-2) @ s_new).squeeze(-2)
     return o.to(torch.bfloat16), s_new.transpose(-1, -2).to(state.dtype)
 
@@ -137,7 +138,7 @@ def carried_state_check():
             kn = F.normalize(k[:, t].float(), p=2, dim=-1)
             s1 = sB * gf[:, t].float().exp().unsqueeze(-1)
             vi = bsig[:, t].float().unsqueeze(-1) * (
-                v[:, t].float() - (kn.unsqueeze(-2) @ sB).squeeze(-2))
+                v[:, t].float() - (kn.unsqueeze(-2) @ s1).squeeze(-2))
             sB = s1 + kn.unsqueeze(-1) * vi.unsqueeze(-2)
         init0 = torch.zeros(1, H, D, D, dtype=torch.float32).npu()
         s17_ref = torch.zeros(1, H, D, D, dtype=torch.float32, device=q.device)
@@ -146,7 +147,7 @@ def carried_state_check():
             kn = F.normalize(k[:, t].float(), p=2, dim=-1)
             s1 = s17_ref * gf[:, t].float().exp().unsqueeze(-1)
             vi = bsig[:, t].float().unsqueeze(-1) * (
-                v[:, t].float() - (kn.unsqueeze(-2) @ s17_ref).squeeze(-2))
+                v[:, t].float() - (kn.unsqueeze(-2) @ s1).squeeze(-2))
             s17_ref = s1 + kn.unsqueeze(-1) * vi.unsqueeze(-2)
         o1, s1_out = decode_ref(q[:, 17:], k[:, 17:], v[:, 17:], g[:, 17:], bsig[:, 17:],
                                 s17_ref.transpose(-1, -2), a_log, dt_bias)

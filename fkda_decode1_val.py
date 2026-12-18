@@ -54,9 +54,15 @@ for seed in (41, 42, 43):
     o_ref, s_ref = ref.decode_ref(q[:, 0], k[:, 0], v[:, 0], g[:, 0],
                                   beta_sig[:, 0], st, ref_a_log, ref_dt_bias)
     o_k, s_k = run_kernel(q, k, v, g, bl, st)
-    eo = (o_k.float() - o_ref.float()).abs().max().item()
+    eo = (o_k.float() - o_ref.float().unsqueeze(1)).abs().max().item()
     es = (s_k - s_ref).abs().max().item()
     ok = eo < 2e-2 and es < 1e-5
+    if eo > 2e-2:
+        pn = (o_k.float() - o_ref.float().unsqueeze(1)).abs().amax(dim=(-1, -2)).squeeze(-1)
+        print("  per-n out diff:", [f"{x:.3e}" for x in pn.tolist()])
+        R = o_k.float()[0, 0, 0, :6] / o_ref.float()[0, 0, :6]
+        print("  out ratio[0,:6]:", [f"{x:.5f}" for x in R.tolist()])
+        print("  o_k[:4]", o_k.float()[0,0,0,:4].tolist(), " o_ref[:4]", o_ref.float()[0,0,:4].tolist())
     failures += 0 if ok else 1
     print(f"fresh seed={seed} out_diff={eo:.3e} state_diff={es:.3e} "
           f"{'PASS' if ok else 'FAIL'}")
@@ -68,7 +74,7 @@ beta_sig = torch.sigmoid(bl.float())
 o_ref, s_ref = ref.decode_ref(q[:, 0], k[:, 0], v[:, 0], g[:, 0],
                               beta_sig[:, 0], st, ref_a_log, ref_dt_bias)
 o_k, s_k = run_kernel(q, k, v, g, bl, st)
-eo = (o_k.float() - o_ref.float()).abs().max().item()
+eo = (o_k.float() - o_ref.float().unsqueeze(1)).abs().max().item()
 es = (s_k - s_ref).abs().max().item()
 finite = torch.isfinite(o_k.float()).all().item()
 ok = eo < 5e-2 and es < 1e-5 and finite
@@ -91,13 +97,29 @@ for seed in (45, 46):
         beta_sig = torch.sigmoid(bl17[:, t].float())
         o, s = ref.decode_ref(q17[:, t], k17[:, t], v17[:, t], g17[:, t],
                               beta_sig, s, ref_a_log, ref_dt_bias)
-    s17 = s.clone()
+    s17 = s.clone().contiguous()
     q, k, v, g, bl, st0 = mk_batch(1, seed + 100)
     beta_sig = torch.sigmoid(bl.float())
     o_ref, s_ref = ref.decode_ref(q[:, 0], k[:, 0], v[:, 0], g[:, 0],
                                   beta_sig, s17, ref_a_log, ref_dt_bias)
     o_k, s_k = run_kernel(q, k, v, g, bl, s17)
-    eo = (o_k.float() - o_ref.float()).abs().max().item()
+    import torch.nn.functional as _F
+    _qn = _F.normalize(q[:, 0].float(), p=2, dim=-1) * SCALE
+    _kn = _F.normalize(k[:, 0].float(), p=2, dim=-1)
+    _g = ref.post_gate(g[:, 0], ref_a_log, ref_dt_bias)
+    _s = s17.clone()
+    _skf = _s.transpose(-1, -2)
+    _sdec = _skf * _g.exp().unsqueeze(-1)
+    _vi = beta_sig.unsqueeze(-1) * (v[:, 0].float() - (_kn.unsqueeze(-2) @ _sdec).squeeze(-2))
+    _snew = (_sdec + _kn.unsqueeze(-1) * _vi.unsqueeze(-2)).transpose(-1, -2)
+    _o = (_qn.unsqueeze(-2) @ _snew.transpose(-1, -2)).squeeze(-2)
+    _d = (s_k - _snew).abs()
+    print("  indep state diff:", _d.max().item(),
+          " indep out diff:", (o_k.float() - _o.unsqueeze(1)).abs().max().item())
+    _ph = _d.amax(dim=(-1, -2)).reshape(-1)
+    print("  per-head s diff:", [f"{x:.2e}" for x in _ph.tolist()])
+    print("  sref diff:", (s_ref - _snew).abs().max().item(), " s17 absmax:", s17.abs().max().item())
+    eo = (o_k.float() - o_ref.float().unsqueeze(1)).abs().max().item()
     es = (s_k - s_ref).abs().max().item()
     ok = eo < 2e-2 and es < 1e-5
     failures += 0 if ok else 1

@@ -119,7 +119,7 @@ extern "C" __global__ __aicore__ void kda_decode1(
     TEventID e2v = pipe.AllocEventID<HardEvent::MTE2_V>();
     TEventID v2s = pipe.AllocEventID<HardEvent::V_S>();
     TEventID v2e3 = pipe.AllocEventID<HardEvent::V_MTE3>();
-    TBuf<TPosition::VECCALC> bSt, bP0, bRow, bVi, bVib, bGfb, bRs, bRs2, bQf, bKf,
+    TBuf<TPosition::VECCALC> bSt, bP0, bRow, bVi, bVib, bRs, bRs2, bQf, bKf,
         bVf, bGf, bBias, bQb, bKb, bVb, bGb, bOb, bAlog, bBt,
     bExA, bExB, bExN, bExSh;
     pipe.InitBuffer(bSt, KD * KD * 4);
@@ -127,7 +127,6 @@ extern "C" __global__ __aicore__ void kda_decode1(
     pipe.InitBuffer(bRow, KD * 4);
     pipe.InitBuffer(bVi, KD * 4);
     pipe.InitBuffer(bVib, 8 * KD * 4);
-    pipe.InitBuffer(bGfb, 8 * KD * 4);
     pipe.InitBuffer(bRs, KD * 4);
     pipe.InitBuffer(bRs2, KD * 4);
     pipe.InitBuffer(bQf, KD * 4);
@@ -148,7 +147,7 @@ extern "C" __global__ __aicore__ void kda_decode1(
     pipe.InitBuffer(bExSh, KD * 4);
     LocalTensor<float> st = bSt.Get<float>(), p0 = bP0.Get<float>();
     LocalTensor<float> rowv = bRow.Get<float>();
-    LocalTensor<float> vi = bVi.Get<float>(), vib = bVib.Get<float>(), gfb = bGfb.Get<float>();
+    LocalTensor<float> vi = bVi.Get<float>(), vib = bVib.Get<float>();
     LocalTensor<float> rs = bRs.Get<float>(), rs2 = bRs2.Get<float>();
     LocalTensor<float> qf = bQf.Get<float>(), kf = bKf.Get<float>();
     LocalTensor<float> vf = bVf.Get<float>(), gf = bGf.Get<float>();
@@ -252,10 +251,8 @@ extern "C" __global__ __aicore__ void kda_decode1(
     PipeBarrier<PIPE_V>();
     ExpAccurate(gf, gf, exA, exB, exN, exSh, KD);
     PipeBarrier<PIPE_V>();
-    // Broadcast gexp per state row: gfb[8*v+j] = gexp[v], consumed by the
-    // decay Muls via the src1RepStride=1-block / src1BlkStride=0 idiom.
-    Brcb(gfb, gf, 16, BrcbRepeatParams(1, 8));
-    PipeBarrier<PIPE_V>();
+    // gexp is per-K-channel (g is a key-dim gate): state decays along the
+    // K axis, matching the FLA KDA recurrent/chunk semantics.
 
     // L2-normalize k, and q with the softmax scale folded in.
     Mul(rowv, kf, kf, KD);
@@ -291,11 +288,17 @@ extern "C" __global__ __aicore__ void kda_decode1(
     Muls(qf, qf, qin, KD);
     PipeBarrier<PIPE_V>();
 
-    // Per-row kn dot products against the undecayed state (t values),
+    // Decay the state in place along the K axis: st[v,k] *= gexp[k]. The
+    // delta prediction must run against the DECAYED state (FLA semantics:
+    // s = s*diag(gexp); t = kn @ s; s += kn (outer) beta*(v - t)).
+    Mul(st, st, gf, RD, KD, BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+    Mul(st[RD], st[RD], gf[RD], RD, KD, BinaryRepeatParams(1, 1, 1, 16, 16, 0));
+    PipeBarrier<PIPE_V>();
+
+    // Per-row kn dot products against the decayed state (t values),
     // accumulated straight into rs.
     Mul(p0, st, kf, RD, KD, BinaryRepeatParams(1, 1, 1, 16, 16, 0));
     Mul(p0[RD], st[RD], kf[RD], RD, KD, BinaryRepeatParams(1, 1, 1, 16, 16, 0));
-    PipeBarrier<PIPE_V>();
     PipeBarrier<PIPE_V>();
     WholeReduceSum(rs, p0, RD, KD, 1, 1, 16);
     WholeReduceSum(rs2, p0[RD], RD, KD, 1, 1, 16);
@@ -303,19 +306,16 @@ extern "C" __global__ __aicore__ void kda_decode1(
     Add(rs, rs, rs2, KD);
     PipeBarrier<PIPE_V>();
 
-    // vi = beta * (v - t), broadcast per row via Brcb, then the delta term
-    // lands in st: st = kf (outer) vi + p0, where p0 = st * gexp.
+    // vi = beta * (v - t), broadcast per row via Brcb; the delta term is
+    // built in p0 and added back onto the decayed state.
     Sub(vi, vf, rs, KD);
     PipeBarrier<PIPE_V>();
     Muls(vi, vi, bval, KD);
     PipeBarrier<PIPE_V>();
-    Mul(p0, st, gfb, RD, KD, BinaryRepeatParams(1, 1, 0, 16, 16, 1));
-    Mul(p0[RD], st[RD], gfb, RD, KD, BinaryRepeatParams(1, 1, 0, 16, 16, 1));
-    PipeBarrier<PIPE_V>();
     Brcb(vib, vi, 16, BrcbRepeatParams(1, 8));
     PipeBarrier<PIPE_V>();
-    Mul(st, kf, vib, RD, KD, BinaryRepeatParams(1, 1, 0, 16, 0, 1));
-    Mul(st[RD], kf[RD], vib, RD, KD, BinaryRepeatParams(1, 1, 0, 16, 0, 1));
+    Mul(p0, kf, vib, RD, KD, BinaryRepeatParams(1, 1, 0, 16, 0, 1));
+    Mul(p0[RD], kf[RD], vib, RD, KD, BinaryRepeatParams(1, 1, 0, 16, 0, 1));
     PipeBarrier<PIPE_V>();
     Add(st, st, p0, RD, KD, BinaryRepeatParams(1, 1, 1, 16, 16, 16));
     PipeBarrier<PIPE_V>();
