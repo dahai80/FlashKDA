@@ -1,0 +1,42 @@
+device: Ascend950DT_9582
+== real-dump-T17-softplus ==
+  flashkda out: max_abs=4.8828e-04 rel=4.975e-03 nan=0 refmax=9.814e-02
+  flashkda state: max_abs=4.7513e-03 rel=9.990e-03 nan=0 refmax=4.756e-01
+  flan out: max_abs=6.5704e-02 rel=6.695e-01 nan=0 refmax=9.814e-02
+  flan state: max_abs=1.6869e-03 rel=3.547e-03 nan=0 refmax=4.756e-01
+== synth-T192-softplus ==
+  flashkda out: max_abs=4.8828e-04 rel=7.576e-03 nan=0 refmax=6.445e-02
+  flashkda state: max_abs=3.4100e-03 rel=4.562e-03 nan=0 refmax=7.474e-01
+  flan out: max_abs=4.8828e-04 rel=7.576e-03 nan=0 refmax=6.445e-02
+  flan state: max_abs=3.4100e-03 rel=4.562e-03 nan=0 refmax=7.474e-01
+== synth-T192-varlen4-softplus ==
+  flashkda out: max_abs=4.8828e-04 rel=7.576e-03 nan=0 refmax=6.445e-02
+  flashkda state: max_abs=4.6088e-03 rel=5.392e-03 nan=0 refmax=8.548e-01
+  flan out: max_abs=4.8828e-04 rel=7.576e-03 nan=0 refmax=6.445e-02
+  flan state: max_abs=4.6093e-03 rel=5.393e-03 nan=0 refmax=8.548e-01
+== extreme-gate-dtbias-x50-T64 ==
+  flashkda out: max_abs=4.8828e-04 rel=6.250e-03 nan=0 refmax=7.812e-02
+  flashkda state: max_abs=6.7109e-03 rel=3.979e-03 nan=0 refmax=1.687e+00
+  flan out: max_abs=1.8799e-02 rel=2.406e-01 nan=0 refmax=7.812e-02
+  flan state: max_abs=6.7094e-03 rel=3.978e-03 nan=0 refmax=1.687e+00
+== extreme-gate-dtbias-x50-T64-flan-safe ==
+  flashkda out: max_abs=4.8828e-04 rel=6.250e-03 nan=0 refmax=7.812e-02
+  flashkda state: max_abs=6.7109e-03 rel=3.979e-03 nan=0 refmax=1.687e+00
+  flan out: max_abs=1.8799e-02 rel=2.406e-01 nan=0 refmax=7.812e-02
+  flan state: max_abs=6.7094e-03 rel=3.978e-03 nan=0 refmax=1.687e+00
+  chain flashkda out: max_abs=4.8828e-04 rel=6.173e-03 nan=0 refmax=7.910e-02
+  chain flashkda state: max_abs=4.3918e-03 rel=6.178e-03 nan=0 refmax=7.109e-01
+  chain flan out: max_abs=4.8828e-04 rel=6.173e-03 nan=0 refmax=7.910e-02
+  chain flan state: max_abs=4.3918e-03 rel=6.178e-03 nan=0 refmax=7.109e-01
+==== PERF: prefill chunk path (ms/call, bf16, H=32 D=128) ====
+T=   512: flashkda    0.501 ms ( 1022101 tok/s) | flan    1.116 ms (  458607 tok/s) | speedup 2.23x
+T=  2048: flashkda    0.917 ms ( 2234399 tok/s) | flan    2.817 ms (  726987 tok/s) | speedup 3.07x
+T=  8192: flashkda    2.245 ms ( 3648222 tok/s) | flan    2.431 ms ( 3370274 tok/s) | speedup 1.08x
+T= 16384: flashkda    4.092 ms ( 4003987 tok/s) | flan    4.619 ms ( 3547021 tok/s) | speedup 1.13x
+T= 32768: flashkda    7.803 ms ( 4199233 tok/s) | flan    8.600 ms ( 3810449 tok/s) | speedup 1.10x
+==== PERF: decode T=1 with carried state ====
+  decode flashkda state: max_abs=1.2558e-03 rel=1.678e-03 nan=0 refmax=7.484e-01
+  decode flashkda out: max_abs=2.4414e-04 rel=5.155e-03 nan=0 refmax=4.736e-02
+  decode flan out: max_abs=2.4414e-04 rel=5.155e-03 nan=0 refmax=4.736e-02
+  decode flan state: max_abs=2.6456e-03 rel=3.535e-03 nan=0 refmax=7.484e-01
+decode latency: flashkda 0.1297 ms | flan recurrent 0.3417 ms
